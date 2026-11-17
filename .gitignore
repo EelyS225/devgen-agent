@@ -1,0 +1,12 @@
+.venv/
+.env
+**/.env
+.claude-runtime/
+__pycache__/
+*.pyc
+
+# Local analysis inputs and generated outputs
+new_staticAnalyze/
+results/
+prepared/
+.step1-*/

@@ -1,0 +1,2 @@
+# Matches the SDK already installed in new_devgen/.venv.
+claude-agent-sdk==0.2.181
