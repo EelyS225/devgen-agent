@@ -1,6 +1,6 @@
 # 本机真实构建、启动、probe 与绑定验证
 
-入口为本目录run_qemu.py。现有agent_start.py仍只执行step1、step2、step3（clangd），尚未调用本模块，也没有接入旧step4运行时修复。旧DevGen_Core未修改。
+入口为本目录run_qemu.py。agent_start.py 的 Step4 已复用同一 runner 完成真实链接、guest/probe 及单会话内修复；初检成功不调用模型。旧DevGen_Core未修改。
 
 ## 镜像制作方式
 
@@ -40,7 +40,7 @@ trap - EXIT
 chmod 600 "$IMAGE_DIR/bullseye.id_rsa"
 ```
 
-先确认没有guest使用待修改镜像。上面安装的是本次已构建的wdt_pci；其他目标需先编译对应模块及依赖，需要固件则复制到镜像/lib/firmware。本次wdt_pci无额外模块/固件依赖。手动制作步骤由用户交互执行，本次未重新制作磁盘。
+先确认没有 guest 使用待修改镜像。当前默认镜像已安装完整模块集合与用户提供的 linux-firmware-20260410.tar.gz 全部内容，详见下方记录。新制作的镜像仍需按上面步骤安装模块及固件；本次未重新制作 Debian 系统。
 
 运行时切换手动镜像，追加：
 
@@ -49,7 +49,7 @@ chmod 600 "$IMAGE_DIR/bullseye.id_rsa"
 --ssh-key /home/eely/DevGen-main/new_devgen/run_qemu/image-manual/bullseye.id_rsa
 ```
 
-现有已验证镜像无需重做。install_modules.sh使用debugfs把暂存模块安装进现有ext4镜像，不需要Docker、sudo或loop挂载；先写临时镜像并检查写入结果，再替换原镜像。重复的Docker制作入口和一键准备入口已清理，重新制镜像统一使用上述手动入口。
+现有已验证镜像无需重做。install_modules.sh 使用 debugfs 将 image/rootfs/lib/modules 和存在时的 image/rootfs/lib/firmware 安装进现有 ext4 镜像，不需要 Docker、sudo 或 loop 挂载。它保留固件符号链接，识别 guest 的 /lib → /usr/lib 布局；空间不足时扩展临时镜像，逐文件读回核对 SHA256、链接目标并执行 e2fsck，通过后才替换原镜像。重复的 Docker 制作入口和一键准备入口已清理，重新制镜像统一使用上述手动入口。
 
 ## 本机路径
 
@@ -63,18 +63,21 @@ chmod 600 "$IMAGE_DIR/bullseye.id_rsa"
 
 保留的准备脚本只有build_linux.sh、install_modules.sh、prepare_image_manual.sh和共用paths.sh。没有测试脚本、重复构建入口或目录根部的历史运行日志。base.config和用户原始环境说明保留；image、out和构建缓存保留且忽略Git。
 
+agent 的 Step4 使用 `--transient`：实际构建、启动和 probe 流程不变，退出前将必要日志片段嵌入 JSON，并清理临时日志；不向 out 重复发布。独立 CLI 默认仍保存 success/failure 目录。共同路径和超时参数由 add_probe_arguments 提供；Step4 使用 --pci-driver 校验预期绑定，具体入口和修复预算见上级 README。收到取消信号时恢复临时 Meson 注册并清理所启动的 VM。
+
 | 内容 | 路径 |
 |---|---|
 | Linux源码 | /home/eely/linux-7.3/linux-7.3.1 |
 | 初始配置 | 本目录base.config，经olddefconfig从7.3.0适配7.3.1 |
 | bzImage | 本目录.linux-build/arch/x86/boot/bzImage |
 | 暂存模块 | 本目录image/rootfs/lib/modules/7.3.1 |
+| 暂存固件 | 本目录image/rootfs/lib/firmware |
 | QEMU源码 | /home/eely/DevGen-main/qemu-8.2.10 |
 | QEMU构建 | /home/eely/DevGen-main/new_devgen/.qemu-build |
 | 现有磁盘与密钥 | 本目录image/bullseye.img、image/bullseye.id_rsa |
 | 结果 | 本目录out/<QOM类型>/success或failure |
 
-内核配置未裁减，已完成bzImage和本次六个设备所需模块：wdt_pci、pcwd_pci、hpilo、phantom、8139too、ie31200_edac。全部模块集合尚未构建完成。需要补编时：
+已完成完整 bzImage 和 2732 个模块，base.config 原有 2663 个 =m 选项全部保留。Linux 7.3.1 的 Loongson PCI I2S Kconfig 未选择所需 generic DMAengine PCM，首次 modpost 出现未定义符号；构建脚本额外启用 CONFIG_SND_SOC_LOONGSON_I2S_PLATFORM=m，由它选择 PCM 支持，保留全部原模块且未修改 base.config 或 Linux 源码。需要补编时：
 
 ```bash
 MODULE_TARGETS=drivers/watchdog/wdt_pci.ko \
@@ -82,6 +85,12 @@ MODULE_TARGETS=drivers/watchdog/wdt_pci.ko \
 bash new_devgen/run_qemu/install_modules.sh
 # 全部模块：不设置MODULE_TARGETS运行build_linux.sh。
 ```
+
+默认 image/bullseye.img 已写入全部 2732 个模块及 depmod 索引，并安装用户提供的 /home/eely/DevGen-main/linux-firmware-20260410.tar.gz 全部 4599 个文件；通过包内 copy-firmware.sh 额外生成 WHENCE 声明的 1967 个固件别名链接，无断链。完整原包内容包含许可证及辅助文件，原 tar.gz 保留。镜像仍为 4 GiB，空间足够，没有扩容。
+
+写入时在临时镜像中操作，7344 个模块/固件/索引文件逐一读回核对 SHA256，1967 个链接逐一核对目标，并通过 e2fsck。真实 KVM snapshot guest 已启动并确认 uname -r=7.3.1、2732 个模块、4599 个固件文件和1967 个链接；aic94xx、amdxdna、rtw88_8822be 的 modinfo/vermagic 与 modprobe --show-depends 均可用。这是模块及固件安装验证，不表示虚拟设备 probe 或全部功能通过。
+
+包内没有 aic94xx-seq.fw，因此该固件仍缺失，需要另行提供。rtw88/rtw8822b_fw.bin 以及 amdnpu/1502_00/npu.sbin、npu_7.sbin 已可访问；amdxdna 的虚拟化检测和 IOMMU 环境要求仍需另行处理，不能由安装模块/固件解决。
 
 ## 与旧流程的对应
 
@@ -163,7 +172,7 @@ run_qemu/
   qemu_build.py            # 子进程、构建、临时Meson注册及恢复
   guest_probe.py           # guest启动、SSH、驱动probe、绑定与日志采集
   build_linux.sh          # 构建内核/指定模块
-  install_modules.sh      # 将暂存模块写入现有镜像，不依赖Docker
+  install_modules.sh      # 将暂存模块及固件写入现有镜像，不依赖Docker
   prepare_image_manual.sh # 可选：宿主机手动重做镜像
   paths.sh                # 准备脚本共用路径
   base.config             # 用户提供的内核配置

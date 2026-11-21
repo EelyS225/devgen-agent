@@ -1,6 +1,8 @@
 # 静态分析优先的 QEMU 设备建模
 
-目标：建模 QEMU 8.2.10 虚拟 PCI 设备，使 Linux 驱动通过真实 probe，并尽量还原功能，同时节省 token。agent 当前实现 step1 结构阶段、step2 行为建模、step3 clangd 检查/修复闭环；独立的 [run_qemu](run_qemu/README.md) 已完成本机 QEMU 链接、Linux 7.3.1 构建、Debian 镜像准备和真实 guest probe 绑定验证，尚未接入 agent 自动修复，功能验证另行进行。
+目标：建模 QEMU 8.2.10 虚拟 PCI 设备，使 Linux 驱动通过真实 probe，并尽量还原功能，同时节省 token。agent 实现 step1 结构阶段、step2 行为建模、step3 clangd 检查/修复，以及 step4 真实 QEMU 链接、guest/probe 检查与会话内修复。step4 复用 [run_qemu](run_qemu/README.md) 的本机流程；完整功能验证另行进行。
+
+本目录是独立 Git 仓库。上传、克隆和外部依赖准备见 [docs/GITHUB.md](docs/GITHUB.md)。运行所需旧提示词已内置到 `prompts/legacy/`，无需仓库外的 DevGen_Core；QEMU/Linux 源码、镜像、固件、静态分析输入、运行结果和密钥均不随代码提交。本文历史示例中的绝对路径是原工作站配置，新机器应通过参数指定。
 
 ## 使用
 
@@ -59,17 +61,17 @@ BAR 大小在 step1 按目标变体的各 BAR 分别计算：找到最大访问�
 
 ## step2 行为建模与 step3 编译修复
 
-主流程位于 `agent_start.py`，提示词组合复用 `prompt_builder.py`，MCP 工具与证据查询复用 `evidence.py`；原有注释保留，新函数附用途注释。新增 `--stage step1|step2|step3|all`，默认仍是 step1。
+主流程位于 `agent_start.py`，提示词组合复用 `prompt_builder.py`，MCP 工具与证据查询复用 `evidence.py`；原有注释保留，新函数附用途注释。支持 `--stage step1|step2|step3|step4|all`，默认仍是 step1。
 
 ```bash
-# 同一例子依次执行 step1、step2、step3；不启动 guest/probe
+# 同一例子依次执行四阶段，包含真实 guest/probe；准备好目标模块及固件后运行
 new_devgen/.venv/bin/python -m new_devgen.agent_start amdxdna --case step1p1 --stage all
 
 # 只基于该例子已完成的 step1 执行 step2
 new_devgen/.venv/bin/python -m new_devgen.agent_start amdxdna --case step1p1 --stage step2
 ```
 
-指定 `--case step1p1` 时，结果位于 `results/amdxdna/step1p1/{step1,step2,step3}/`；step1 保留 C、result.json、run.json；step2/step3 仅 C 和程序生成的 run.json，修复说明合并入 run.json。未指定 case 则使用 `results/<driver>/{step1,step2,step3}`。step2 成功只代表生成行为代码；step3 成功才代表通过 clangd，不代表链接或 probe 通过。
+指定 `--case step1p1` 时，结果位于 `results/amdxdna/step1p1/{step1,step2,step3,step4}/`；step1 保留 C、result.json、run.json；后续阶段仅 C 和程序生成的 run.json，修复说明合并入 run.json。未指定 case 则使用 `results/<driver>/{step1,step2,step3,step4}`。step2 成功只代表生成行为代码；step3 成功才代表通过 clangd；step4 成功表示该代码真实链接且目标驱动绑定通过。
 
 step2 复用旧 system.txt 和 step2.txt 的实现目标/必需行为清单，使用 prompts/step2_agent.md 规定摘要优先和源码补缺规则。truman_loader.build_summary_step2 直接调用根目录 extract_mmio_reads.py，在内存中提取 device、原始 probe、MMIO 读写、调用链、相关完整 CFG 和候选读；不发送 schema_version/summary_type，其余提取内容保持原样。格式说明使用 prompts/static_summary/step2.md，不再发送重复读节点索引或完整 truman_format.md。必要时通过 read_source/search_source 查 Linux 源码，包括宏、硬件结构、静态表和当前变体的间接调用绑定。名字只用于定位，不作为行为证据。
 
@@ -81,7 +83,7 @@ Step2 宿主仅解析 JSON 并提取非空 code 字符串保存 C，不做模板
 
 提示词同时提供旧 `two_examples.txt` 的完整设备示例，去除末尾“回复 OK”握手。示例仅用于 QEMU API/实现方式参考，必须使用当前设备模板和驱动证据。程序直接提取 C；编译检查交给 Step3，真实 probe 和功能还原仍需后续运行验证。
 
-qemu_search / qemu_read 已从工具定义、允许列表和 step2/step3 注册中移除。step2 仅开放 read_source/search_source，不注册 analysis 或 modeling/read_nodes；step3 仅开放 read_source/search_source/repair_check。QEMU 查询专用预算及 --qemu-source 参数一并移除；clangd 检查和真实编译数据库继续保留。
+qemu_search / qemu_read 已从工具定义、允许列表和各阶段注册中移除。step2 仅开放 read_source/search_source，不注册 analysis 或 modeling/read_nodes；step3 仅开放 read_source/search_source/repair_check。step4 的 --qemu-source 指定真实构建的源码路径，不开放 QEMU 检索工具；clangd 检查和真实编译数据库继续保留。
 
 step2 不再嵌套修复循环。step3 只读取 step2 C，不读取上一阶段 result.json 或 run.json。程序先以真实 QEMU 编译数据库执行 `clangd --check`，通过则直接保存结果，query 次数为零；失败才启动一次 agent query。提示词复用旧 step3.txt，并附完整模板、上一版 C、当前 clangd 初检及已有 Step3 失败记录；不发送静态分析 summary 或 truman_format.md。上一阶段 run.json/result.json 均不读取、不发给模型；成功仅保存 C/run.json，修复说明写入 run.json，阻塞时在 failure.json 保留具体 blocked_reason 和诊断。历史失败标明为旧尝试，按代码哈希区分；会话内新失败由 repair_check 直接返回。同一会话由 agent 决定修改和复检，通过 repair_check 提交精确小补丁，工具实际执行 clangd；失败继续在该会话修复，通过后停止修改/检查并返回已检查代码的哈希和修改说明。宿主不按失败次数重启 query，只发布真实检查通过且哈希一致的候选文件；失败保留旧成功结果。
 
@@ -90,12 +92,37 @@ step2 不再嵌套修复循环。step3 只读取 step2 C，不读取上一阶段
 new_devgen/.venv/bin/python -m new_devgen.agent_start amdxdna --case step1p1 --stage step3
 ```
 
-Step4 已提供 build_summary_step4 和 compose_step4；摘要删除 schema_version/summary_type，其余内容不变。prompts/step4_agent.md 复用旧 Step4 的失败定位和最小行为修复逻辑，配合完整模板、上一版 C、带哈希的相关失败日志、静态摘要与按需 Linux 源码查询。计划通过 repair_probe 小补丁及真实验证闭环输出已验证哈希和修改列表；该工具和运行会话尚未实现，也未接入 run_qemu。后续方案见 PLAN.md。
+Step4 的实际流程和调用方式见下节。build_summary_step4 和 compose_step4 继续使用已有静态提取规则，旧 DevGen_Core 流程不变。
 
 step3 默认最多6次工具检查（不含宿主初检）、25 turns、900秒、40000字符 Linux 源码补缺预算；不加载静态分析 summary。参数为 `--step3-checks/--step3-turns/--step3-timeout/--step3-evidence-chars`。移除旧 `--repair-attempts`，不再按错误次数开启新会话。检查次数/时间/模型预算耗尽时失败，不自动换会话重试，也不假报编译成功。step2 仍默认120000字符 Linux 源码工具返回预算、1500秒、65 turns；初始摘要、提示词和生成代码不计入该字符预算。run.json 记录 prompt_chars、system_prompt_chars、summary_chars 及提取代码来源哈希，不保存摘要副本。
 
 
 检查需要 `--qemu-build`（默认 new_devgen/.qemu-build，须有 compile_commands.json 和生成头文件）、`--clangd`（自动找 clangd 或 clangd-16）。本机已配置 x86_64-softmmu 并生成 EDU 编译依赖。检查器复用 hw/misc/edu.c 的真实编译参数，为候选文件构建临时数据库；不会改写 QEMU 源码或冒用无 include 的 fallback 检查。
+
+## step4 真实 probe 与会话内修复
+
+```bash
+# 只检查已有 Step3 设备及 QEMU/guest 路径，不构建、不启动 guest、不调用模型
+new_devgen/.venv/bin/python -m new_devgen.agent_start amdxdna --case step1p1 --stage step4 --prepare
+
+# 真实验证；初检失败时在一次会话内修复和复检
+new_devgen/.venv/bin/python -m new_devgen.agent_start amdxdna --case step1p1 --stage step4 \
+  --pci-driver amdxdna --module amdxdna
+```
+
+本机已用旧 wdt_pci 样本通过 Step4 的真实 KVM 链接/启动/绑定集成检查，零模型调用。默认 TCG 曾在240秒启动期限内未等到网络服务就绪；可用 `--accel kvm`（本机具备权限）或调整 `--boot-timeout`。这项检查不代表 amdxdna 等其他设备已有模块/固件或已通过 probe，也未评估付费模型的实际修复质量。
+
+Step4 只从上一阶段读取 `<driver>_pci.c`。首先真实编译/链接 QEMU、启动 snapshot guest、等待 SSH、加载/重载模块并触发 probe，最后刷新 `lspci -k -s 00:04.0`；必须绑定到预期驱动。初检通过直接保存完整 C 和 run.json，不调用模型，也不加载静态分析。默认预期驱动和模块名都取 driver；若 Linux 驱动名、模块名与建模名称不同，通过 `--pci-driver`、`--module` 明确指定。
+
+设备失败时仅启动一次 SDK query，发送完整 pci_template.txt、Step3 C、当前及相关历史失败记录、prompts/static_summary/step4.md 格式说明，以及 truman_loader.build_summary_step4 在内存提取的完整 probe 摘要。沿用 prompts/step4_agent.md 的最小修复规则，只开放两个 MCP server：evidence 提供 read_source/search_source；repair 提供 repair_probe。没有 analysis/analyze 工具。
+
+`repair_probe(edits=[{"old":"唯一旧片段","new":"新片段"}])` 原子应用小补丁并执行真实构建及 guest/probe 检查。工具返回当前哈希、失败阶段/类别、命令结果、日志片段及预期/实际绑定；失败后继续在原会话定向修改。空 edits 可复检当前代码。保留已有注释、设备类型及已有模板结构；历史按 BAR 分发实现可沿用，不要求为匹配当前回调命名而重构。Step4 使用真实构建检查语法/API/链接，不额外重复 clangd。
+
+成功后工具拒绝继续修改；模型最终仅返回已验证哈希、changes 和状态，宿主从候选文件保存完整设备。最终代码、验证输入和模型报告的哈希必须一致，且绑定到预期驱动。成功结果为 `step4/<driver>_pci.c`、`step4/run.json`，不生成模型报告文件；发布失败时恢复旧成功目录。
+
+配置/依赖明确缺失时停止并记录原因；其他构建、启动和 probe 失败由 agent 结合日志判断。默认最多6次修复复检（不含初检）、35 turns、5400秒单会话期限和90000字符源码证据预算，参数为 `--step4-checks/--step4-turns/--step4-timeout/--step4-evidence-chars`。预算耗尽不另开会话。最终失败只写 `step4/failure.json`，保留原成功 C/run.json；记录宿主 stage、真实 failure_stage/failure_category、每次候选哈希与命令/日志片段、blocked_reason、缺失符号和 SDK 用量。日志片段有长度限制，截断会显式标记；不保存完整对话或中间候选。
+
+guest/QEMU 参数与独立 run_qemu 共用：`--qemu-source`、`--qemu-build`、`--kernel`、`--image`、`--ssh-key`、`--ssh-port`、`--accel`、`--build-timeout`、`--boot-timeout`、`--probe-timeout` 等。默认使用现有 Linux 7.3.1 内核和 bullseye 镜像。Step4 使用 transient 运行模式，在临时日志删除前提取必要诊断，不在 run_qemu/out 重复发布产物；超时取消会等待 runner 清理其 VM 和临时 Meson 注册。probe 通过后的 `functional_verified` 仍为 false。
 
 ## 控制 token 与目录清理
 

@@ -77,11 +77,19 @@ execute_step3 只读取 step2 C，不读取上一阶段 result.json/run.json，�
 
 EvidenceStore.invoke 抑制重复请求，源码重叠读取仅返回新增行，预算拒绝的内容不登记。step3 内多轮编辑/检查共用同一去重记录；各阶段独立会话使用各自记录。step2 默认120000字符 Linux 源码工具返回预算，step3 为40000字符 Linux 源码补缺预算，不包含静态分析。初始摘要与生成代码不计入工具字符预算；run.json 记录 Step2 的提示词和摘要字符数，不能据此声称限制了总 token。qemu_read/qemu_search 已从工具定义、允许列表和所有阶段注册中移除，QEMU 查询预算及 --qemu-source 参数一并移除；clangd 检查仍使用 --qemu-build 的真实编译数据库。默认片段40行、分页5条、搜索15条、单次响应12000字符。clangd 工作目录固定为 .qemu-build。
 
-`--stage all` 顺序执行三个阶段，前一步失败即停止。step3 默认6次工具检查、25 turns、900秒，可分别调整 step3-checks/turns/timeout。probe_verified 和 linked_build_verified 仍为 false。
+`--stage all` 顺序执行四个阶段，前一步失败即停止。step3 默认6次工具检查、25 turns、900秒，可分别调整 step3-checks/turns/timeout。step3 的 probe_verified 和 linked_build_verified 仍为 false；只有 step4 能完成真实链接与绑定验证。
 
-## step4 接口与后续流程
+## step4 真实验证和修复
 
-truman_loader.build_summary_step4(model, model_path) 委托 extract_step4_summary.extract_summary 在内存提取 probe 可达调用链、完整 CFG、ops、unresolved_calls 等；移除 schema_version/summary_type，其余内容保持原样。格式说明位于 prompts/static_summary/step4.md；本轮封装摘要及 compose_step4，新增 prompts/step4_agent.md，没有增加 --stage step4，也没有调用 run_qemu。提示词包含完整模板、上一版 C、当前及历史失败记录，并约定后续 repair_probe 工具协议；工具和运行会话尚未实现。后续计划是在 step3 C 上先执行 run_probe，失败后按阶段和类别定向修复，摘要加日志直接提供模型、仅查 Linux 源码，在一次会话中小补丁和真实复检，最终按代码哈希及预期驱动绑定发布。具体步骤见 PLAN.md。
+execute_step4 只读取 step3 C，先调用现有 run_qemu.py 的 transient 模式：真实注册候选、ninja 构建/链接、启动 snapshot guest、等待 SSH、检查/重载驱动及触发 probe，再刷新最终 lspci。初检成功直接保存完整 C/run.json，模型 query 次数为零，静态分析也无需加载。预期绑定驱动由 --pci-driver 指定，模块由 --module 指定，二者默认 driver。
+
+初检失败后，明确的宿主配置、构建锁冲突和 guest 缺模块会阻塞并记录；其他失败进入一次修复会话。truman_loader.build_summary_step4(model, model_path) 委托 extract_step4_summary.extract_summary 在内存提取 probe 可达调用链、完整 CFG、ops、unresolved_calls 等，不裁剪已提供静态证据。compose_step4 发送 prompts/step4_agent.md、共享模板规则、完整模板、prompts/static_summary/step4.md 格式说明、摘要、上一版 C 和当前/历史失败记录；不读取上一阶段 result.json/run.json。
+
+两个 MCP server 分别提供 Linux read_source/search_source 和 ProbeRepairWorkspace.repair_probe。没有 analysis/analyze 或 QEMU 源码检索工具。repair_probe 接收 edits=[{old,new}]，复用 Step3 的精确原子补丁事务，保持现有注释和设备类型/结构；在同一会话内执行真实 QEMU 构建及 guest 验证。Step4 用真实编译/链接覆盖 API 和语法错误，不重复 clangd。空 edits 用于复检。失败返回 stage/category、命令结果、带截断标志的必要日志、当前哈希和预期/实际绑定，agent 依据新失败继续修改。
+
+检查成功或明确缺少前提后工具停止接受补丁。agent 最后仅返回 status、code_sha256、changes、needed_sources、blocked_reason；宿主保存的是候选完整 C，不要求模型重发全文。成功必须核对最终代码、真实验证和模型报告哈希一致，并确认预期驱动绑定。发布通过临时目录替换并在错误时恢复旧成功目录；probe 成功不等于完整功能验证。
+
+失败只写 step4/failure.json，包含宿主阶段、真实失败阶段/类别、逐次候选哈希及相关命令/日志、最终 blocked_reason/缺失符号和用量，不覆盖旧成功 C/run.json。默认6次修复检查（不含初检）、35 turns、5400秒单会话限时、90000字符 Linux 证据预算，不按失败次数重启 query。runner 在临时日志删除前提取必要诊断，不重复发布 run_qemu/out；取消时先等待 runner 清理 VM、恢复 Meson 并删除临时候选。
 
 ## 当前提示词来源与职责
 
@@ -92,9 +100,9 @@ truman_loader.build_summary_step4(model, model_path) 委托 extract_step4_summar
 | Step1 | prompts/agent_adapter.md（ID/BAR 范围、源码补缺、BAR 大小和 JSON 协议）；prompts/template_rules.md（共享模板约束）；旧 step0.txt 的 PCI Rules 段；旧 step1.txt 的 PCI Identification/BAR 段（省略冲突大小规则）；prompts/static_summary/step1.md（字段说明）；prompts/pci_template.txt（完整模板） | device/id_table/io 摘要及源码根。模型返回 replacements/facts，程序渲染 C 并保留 result.json/run.json；result 内容不传给下阶段。 |
 | Step2 | 旧 step2.txt 在 STRICT PROHIBITIONS 前的目标及行为清单（适配 Step4 行为修复边界）；prompts/template_rules.md；prompts/step2_agent.md（摘要优先、源码补缺、模板实施与 code 输出）；旧 two_examples.txt（移除 OK 握手）；prompts/static_summary/step2.md；prompts/pci_template.txt | Step2 完整摘要、Step1 C、源码工具预算；不读取 Step1 result/run。模型返回 code，程序直接提取 C，保留 run.json，不检查代码内容。 |
 | Step3 | 旧 step3.txt 在 MISSING DRIVER SYMBOLS RULE 前的最小编译修复规则；prompts/template_rules.md；prompts/evidence_retrieval.md（仅按诊断查源码）；prompt_builder.py 中 AGENT REPAIR PROTOCOL（单会话小补丁、检查、哈希、blocked 协议）；prompts/pci_template.txt | Step2 C、当前 clangd 失败及相关历史失败。无上一阶段 result/run。模型通过 repair_check 修改候选，最终返回已验证哈希/修复说明或具体失败原因；宿主仅保存 C/run.json 或 failure.json。 |
-| Step4（预备，未接入执行） | prompts/step4_agent.md（从旧 Step4 改编的故障诊断、最小修复、源码补缺和单会话验证协议）；prompts/template_rules.md；prompts/static_summary/step4.md；prompts/pci_template.txt；调用方可选提供修复示例，不自动重复拼接旧 step4.txt | Step4 完整摘要、Step3 C、带哈希的当前/相关历史构建、guest、QEMU、dmesg/probe 失败记录；无上一阶段 result/run。计划在一次 agent 会话内多次 repair_probe，最终返回已验证哈希或 blocked_reason；该工具和执行入口尚未实现。 |
+| Step4 | prompts/step4_agent.md（从旧 Step4 改编的故障诊断、最小修复、源码补缺和单会话验证协议）；prompts/template_rules.md；prompts/static_summary/step4.md；prompts/pci_template.txt；调用方可选提供修复示例，不自动重复拼接旧 step4.txt | 初检成功零 query；失败时提供 Step4 完整摘要、Step3 C、带哈希的当前/相关历史构建、guest、QEMU、dmesg/probe 失败记录；无上一阶段 result/run。一次会话内多次 repair_probe，最终返回已验证哈希或 blocked_reason；宿主保存完整 C/run.json 或 failure.json。 |
 
-“一个 agent 会话”指一次 SDK query 调用，内部可有多轮模型回复和多次工具调用，并非只有一次模型回复。Step3 宿主初检通过时不调用 query；失败后只启动一次 query，不按检查失败次数另开会话。Step4 将遵循同一原则。
+“一个 agent 会话”指一次 SDK query 调用，内部可有多轮模型回复和多次工具调用，并非只有一次模型回复。Step3/Step4 宿主初检通过时不调用 query；失败后只启动一次 query，不按检查失败次数另开会话。
 
 ## 动态摘要的内容与提示词长度（当前离线测量）
 
@@ -105,7 +113,7 @@ truman_loader.build_summary_step4(model, model_path) 委托 extract_step4_summar
 | Step1 | device、id_table、io。完整提供 PCI 身份表与 BAR/I/O 证据，不含函数和操作节点。 |
 | Step2 | device、原始 probe、mmio_read、mmio_read_chains、funcs、candidate_read、mmio_write，以及存在时的 recursive_calls。funcs 保留确定 MMIO 读函数及其上游的完整 CFG；候选 read 只作线索。 |
 | Step3 | 无静态摘要。动态输入为上一版 C、当前 clangd 结果、相关历史失败记录。 |
-| Step4（预备） | device、io、id_table、probe、probe_call_chains、funcs、ops、unresolved_calls、unavailable_funcs，以及存在时的 recursive_calls；只覆盖 probe 已解析可达部分。 |
+| Step4 | device、io、id_table、probe、probe_call_chains、funcs、ops、unresolved_calls、unavailable_funcs，以及存在时的 recursive_calls；只覆盖 probe 已解析可达部分。 |
 
 以下均为 Unicode 字符数，不是 token 数。共同 system.txt 为438字符，完整 PCI 模板约13,018字符，Step2 设备示例约19,799字符。表中“固定输入”是当前规则/完整模板/格式说明加该设备摘要，Step2/3/4 未加上一版 C；Step3/4 使用空诊断/失败对象，实际需再加相应 C 和失败日志。
 
@@ -121,4 +129,4 @@ Step1/Step3 提示词体积相对适中；Step2 aic94xx/amdxdna 与 Step4 aic94x
 
 当前没有本地目标模型 tokenizer 的精确计数，也没有自动上下文预检；不能将字符数除以固定常数当作模型 token 数。若仅用于量级判断，30万字符按每 token 2～4字符可约为7.5～15万 token，具体取决于目标 tokenizer、LLVM/JSON/代码和中文比例；工具、推理与完整 C 输出还需额外空间。运行前应针对实际 --model 的上下文和输出上限测量/留量，不能据此宣称某模型一定容纳得下。
 
-从机制看，Step1/Step2/Step3 的 SDK 查询、工具与产物流程可用，Step3 的无静态分析输入、一次 query 多次补丁/检查和最终哈希约束已离线回归；CLI 工具可见性也已初始化验证。未调用付费模型验证当前提示词的行为建模效果。Step2 完整 C 输出可能触及输出上限；Step3 的 clangd 成功不证明链接或 probe。Step4 尚缺执行入口及 repair_probe，不能据提示词已存在认定可运行。函数指针造成的摘要缺口仍要查源码，例如 amdxdna Step4 仅收录3个函数体、rtw88 Step2 仅收录6个底层读函数；长上下文本身不会补齐这些关系。
+Step4 的执行入口、真实 runner 复用和 repair_probe 已接入；一次 query 多次修复/复检、失败证据、哈希与驱动约束及取消清理已离线回归。真实 CLI init/get_mcp_status 确认仅有 read_source/search_source/repair_probe，未发送模型请求。旧 wdt_pci 样本已通过真实 KVM 构建/启动/绑定及零 query 保存集成检查；默认 TCG 的240秒启动超时也按 boot 类别保留诊断。本轮未用付费模型验证修复质量。Step2 完整 C 输出可能触及输出上限；Step3 的 clangd 成功不证明链接或 probe。函数指针造成的摘要缺口仍要查源码，例如 amdxdna Step4 仅收录3个函数体、rtw88 Step2 仅收录6个底层读函数；长上下文本身不会补齐这些关系。

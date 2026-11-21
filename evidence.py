@@ -25,6 +25,9 @@ class RepairWorkspace:
         """原子应用精确替换后检查；同一会话保留失败候选以继续修复。"""
         async with self.lock:
             try:
+                if getattr(self, 'stop_after_validation', False) and self.validation and (
+                        self.validation.get('passed') or self.validation.get('blocked_reason')):
+                    raise ValueError('Verification succeeded or a prerequisite is missing; stop and return the current hash/status')
                 if self.checks >= self.max_checks:
                     raise ValueError('Check budget exhausted; return blocked, not success')
                 if not isinstance(edits, list):
@@ -60,6 +63,30 @@ class RepairWorkspace:
             """将 MCP 请求交给串行化的候选编辑/检查事务。"""
             return await self.repair_check(args['edits'])
         return create_sdk_mcp_server(name='repair', tools=[repair_check])
+
+
+class ProbeRepairWorkspace(RepairWorkspace):
+    """复用固定候选补丁事务，在一次会话内执行真实构建和 probe。"""
+
+    stop_after_validation = True
+
+    async def repair_probe(self, edits: list) -> dict:
+        """成功或明确的环境阻塞后停止修改，避免失去已验证的候选。"""
+        return await self.repair_check(edits)
+
+    def sdk_server(self):
+        """仅暴露 repair_probe；编辑与真实检查通过一个 MCP 调用串行完成。"""
+        from claude_agent_sdk import tool, create_sdk_mcp_server
+
+        @tool('repair_probe', 'Apply exact minimal edits to the current candidate, build/link QEMU and verify the expected guest driver. Repeat on device failures in this session.',
+              {'type': 'object', 'properties': {'edits': {'type': 'array', 'items': {
+                  'type': 'object', 'properties': {'old': {'type': 'string'}, 'new': {'type': 'string'}},
+                  'required': ['old', 'new']}}}, 'required': ['edits']})
+        async def repair_probe(args):
+            """将模型的小补丁交给宿主候选与真实验证事务。"""
+            return await self.repair_probe(args['edits'])
+
+        return create_sdk_mcp_server(name='repair', tools=[repair_probe])
 
 
 def read_operations(model: dict) -> list:

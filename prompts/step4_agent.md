@@ -40,12 +40,18 @@ show techniques only; their architecture, constants and registers are not facts.
 
 ## AGENT REPAIR AND VERIFICATION PROTOCOL
 
-PREVIOUS CODE is the initial candidate. The planned repair_probe tool accepts
+PREVIOUS CODE is the initial candidate. The repair_probe tool accepts
 edits=[{"old":"unique existing text","new":"replacement"}]. Apply small edits to
 the current candidate; each old string must match once, with edits applied in
 order. The tool checks the candidate, performs a real QEMU build and guest/probe
 verification through run_qemu, and returns code_sha256, validation status, failure
 stage/category, relevant diagnostics and expected/actual driver binding.
+An empty edits array checks the unchanged current candidate. Edits apply
+atomically; preserve all existing comments. Every check is a real build/link and
+guest run, so inspect the previous diagnostics before spending another check.
+The tool stops accepting edits after success or an explicit missing prerequisite.
+No analysis/analyze tool is available: use the supplied STATIC SUMMARY and the
+two Linux source tools.
 
 All edits/checks are sequential in this same session. After a failed check, use
 its returned candidate hash and diagnostics to make the next targeted repair;

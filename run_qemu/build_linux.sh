@@ -6,6 +6,13 @@ mkdir -p "$LINUX_BUILD" "$IMAGE_DIR/rootfs"
 if [[ ! -f "$LINUX_BUILD/.config" ]]; then
     cp "$RUN_DIR/base.config" "$LINUX_BUILD/.config"
 fi
+# Linux 7.3.1's PCI Loongson I2S Kconfig omits the generic PCM dependency.
+# Keep every supplied module enabled and select the platform sibling to retain
+# the SND_SOC_GENERIC_DMAENGINE_PCM/SND_DMAENGINE_PCM support from base.config.
+if grep -q '^CONFIG_SND_SOC_LOONGSON_I2S_PCI=[my]$' "$LINUX_BUILD/.config" &&
+   ! grep -q '^CONFIG_SND_SOC_LOONGSON_I2S_PLATFORM=[my]$' "$LINUX_BUILD/.config"; then
+    "$LINUX_SOURCE/scripts/config" --file "$LINUX_BUILD/.config" --module SND_SOC_LOONGSON_I2S_PLATFORM
+fi
 make -C "$LINUX_SOURCE" O="$LINUX_BUILD" ARCH=x86_64 CC=gcc AR=ar LD=ld OBJCOPY=objcopy olddefconfig
 if [[ -z ${MODULE_TARGETS:-} ]]; then
     make -C "$LINUX_SOURCE" O="$LINUX_BUILD" ARCH=x86_64 CC=gcc AR=ar LD=ld OBJCOPY=objcopy -j"$JOBS" bzImage modules

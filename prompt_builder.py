@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LEGACY = HERE.parent / 'DevGen_Core/prompts'
+LEGACY = HERE / 'prompts/legacy'
 
 
 def before(text: str, marker: str) -> str:
@@ -54,7 +54,7 @@ def compose_step2(code: str, source_root: Path,
 def compose_step4(summary: dict, code: str, failure_records: dict,
                   source_root: Path, template: str | None = None,
                   examples: str = '') -> tuple[str, str]:
-    """预备 Step4 提示词：模板、上一版 C、失败记录与摘要；尚未接入运行。"""
+    """组合 Step4 真实验证修复提示：完整模板、上一版 C、失败记录和静态摘要。"""
     rules = (HERE / 'prompts/step4_agent.md').read_text().replace('`DRIVER_PATH`', str(source_root))
     parts = [rules, (HERE / 'prompts/template_rules.md').read_text(),
         template_context(summary['device'], template),

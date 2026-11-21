@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Agent SDK structure phase; run with python -m new_devgen.agent_step1."""
+"""QEMU PCI modeling, compile repair and real guest/probe verification agent."""
 from __future__ import annotations
 
 import argparse
@@ -10,19 +10,23 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 from datetime import datetime, timezone
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
 try:
-    from .evidence import EvidenceStore, RepairWorkspace
-    from .truman_loader import load_summary, build_summary_step2
-    from .prompt_builder import compose, compose_step2, compose_step3
-except ImportError:  # direct ``python new_devgen/agent_step1.py`` convenience
-    from evidence import EvidenceStore, RepairWorkspace
-    from truman_loader import load_summary, build_summary_step2
-    from prompt_builder import compose, compose_step2, compose_step3
+    from .evidence import EvidenceStore, RepairWorkspace, ProbeRepairWorkspace
+    from .truman_loader import load_summary, build_summary_step2, build_summary_step4, SCHEMA
+    from .prompt_builder import compose, compose_step2, compose_step3, compose_step4, LEGACY
+    from .run_qemu.run_qemu import add_probe_arguments, preflight as probe_preflight
+except ImportError:  # direct ``python new_devgen/agent_start.py`` convenience
+    from evidence import EvidenceStore, RepairWorkspace, ProbeRepairWorkspace
+    from truman_loader import load_summary, build_summary_step2, build_summary_step4, SCHEMA
+    from prompt_builder import compose, compose_step2, compose_step3, compose_step4, LEGACY
+    from run_qemu.run_qemu import add_probe_arguments, preflight as probe_preflight
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_SOURCE = Path('/home/eely/Truman_new/truman-work/linux-7.3.1-analysis')
@@ -172,7 +176,8 @@ def render_result(result: dict, template: str, device: str) -> tuple[str, dict]:
 
 def prepare(args):
     # Standalone Step3 needs only existing C, template and diagnostics, never model.json.
-    if args.stage == 'step3':
+    # Step4 loads its static summary only when a real failure needs a repair session.
+    if args.stage in ('step3', 'step4'):
         return {}, '', '', args.template.read_text(), {'driver': args.driver}
     #加载全部静态分析结果到model
     model_path = args.analysis_dir.resolve() / args.driver / 'model.json'
@@ -321,8 +326,9 @@ def c_code_view(code: str, keep_literals: bool = False) -> str:
     return re.sub(tokens, mask, code, flags=re.S)
 
 
-def validate_step2(code: str, driver: str, template: str | None = None) -> str:
-    """Step3 候选骨架约束；保留旧函数名，Step2 直接提取时不调用。"""
+def validate_step2(code: str, driver: str, template: str | None = None,
+                   preserve_existing: bool = False) -> str:
+    """Step3/Step4 候选结构约束；Step4 可沿用历史 BAR 回调，Step2 不调用。"""
     if not isinstance(code, str) or not code.strip():
         raise ValueError('step2 requires complete code')
     # Comments and literals can describe placeholders/APIs without executing them.
@@ -341,13 +347,20 @@ def validate_step2(code: str, driver: str, template: str | None = None) -> str:
     for name in functions:
         if not re.search(r'\b' + re.escape(name) + r'\s*\([^;{}]*\)\s*\{', executable):
             raise ValueError(f'Missing template function {name}')
-    for label, pattern in (
+    required = [
             ('PCIBaseState', r'\bstruct\s+PCIBaseState\s*\{'),
             ('BARInfo', r'\bBARInfo\b'),
-            ('MMIO ops', r'\bMemoryRegionOps\s+pcibase_mmio_ops\s*='),
-            ('PIO ops', r'\bMemoryRegionOps\s+pcibase_pio_ops\s*='),
             ('TypeInfo', r'\bTypeInfo\s+\w+\s*='),
-            ('type_init', r'\btype_init\s*\(\s*pcibase_register_types\s*\)')):
+            ('type_init', r'\btype_init\s*\(\s*pcibase_register_types\s*\)')]
+    if preserve_existing:
+        # Historical devices can already dispatch per BAR. Preserve their working
+        # hooks/ops instead of renaming them just to satisfy the current template.
+        ops = re.findall(r'\bMemoryRegionOps\s+(\w+)\s*=', baseline)
+        required.extend((name, r'\bMemoryRegionOps\s+' + re.escape(name) + r'\s*=') for name in ops)
+    else:
+        required.extend((('MMIO ops', r'\bMemoryRegionOps\s+pcibase_mmio_ops\s*='),
+                         ('PIO ops', r'\bMemoryRegionOps\s+pcibase_pio_ops\s*=')))
+    for label, pattern in required:
         if not re.search(pattern, executable):
             raise ValueError(f'Missing required PCI template structure or registration: {label}')
     return code
@@ -408,8 +421,7 @@ async def execute_step2(args, base: Path, workspace: Path, model: dict) -> int:
             'evidence_chars': store.used_chars, 'tool_calls': store.calls,
             'evidence_dedup': {'linux': store.stats()},
             'prompt_sources': {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in (
-                HERE.parent / 'DevGen_Core/prompts/step2.txt', HERE.parent / 'DevGen_Core/prompts/system.txt',
-                HERE.parent / 'DevGen_Core/prompts/two_examples.txt',
+                LEGACY / 'step2.txt', LEGACY / 'system.txt', LEGACY / 'two_examples.txt',
                 HERE / 'prompts/step2_agent.md', HERE / 'prompts/static_summary/step2.md',
                 HERE / 'prompts/template_rules.md', args.template,
                 HERE / 'prompt_builder.py', HERE / 'truman_loader.py', HERE / 'extract_mmio_reads.py')},
@@ -502,7 +514,7 @@ async def execute_step3(args, base: Path, workspace: Path) -> int:
             'compile_repairs': repair_report['repairs'],
             'previous_code_sha256': hashlib.sha256(original.encode()).hexdigest(),
             'prompt_sources': {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in (
-                HERE.parent / 'DevGen_Core/prompts/step3.txt', HERE.parent / 'DevGen_Core/prompts/system.txt',
+                LEGACY / 'step3.txt', LEGACY / 'system.txt',
                 HERE / 'prompts/template_rules.md', args.template,
                 HERE / 'prompts/evidence_retrieval.md', HERE / 'prompt_builder.py')},
             'evidence_dedup': {'linux': store.stats()}}
@@ -516,6 +528,239 @@ async def execute_step3(args, base: Path, workspace: Path) -> int:
             'input_code_sha256': hashlib.sha256(original.encode()).hexdigest() if 'original' in locals() else None,
             'probe_verified': False})
         print(f'Step3 failed: {exc}', flush=True)
+        return 1
+
+
+def probe_options(args, path: Path):
+    """沿用 run_qemu 参数，只允许验证固定候选和明确的预期驱动。"""
+    values = vars(args).copy()
+    values.update(code=path, device=None, vendor_id=None, device_id=None, output=None,
+                  prepare=False, build_only=False, transient=True,
+                  pci_driver=args.pci_driver or args.driver,
+                  module=args.module or args.pci_driver or args.driver)
+    return argparse.Namespace(**values)
+
+
+def probe_blocker(validation: dict) -> str | None:
+    """仅将明确的宿主配置或缺模块证据判为阻塞，设备/启动失败交给 agent。"""
+    if validation.get('failure_category') in ('configuration_error', 'build_busy', 'host_error', 'input_changed'):
+        return validation.get('error') or validation['failure_category']
+    commands = validation.get('diagnostics', {}).get('probe_commands.txt', {}).get('text', '')
+    if re.search(r'modprobe:.*(?:FATAL|ERROR):.*Module\s+\S+\s+not found', commands, re.I):
+        return 'Guest kernel module is missing: ' + commands.strip()[:1500]
+    return None
+
+
+async def check_probe(args, path: Path) -> dict:
+    """异步复用真实 runner；取消时先让子进程恢复 Meson、关机和清理再返回。"""
+    config = probe_options(args, path)
+    argv = [sys.executable, str(HERE / 'run_qemu/run_qemu.py'), '--code', str(path), '--transient']
+    for name in ('pci_driver', 'module', 'qemu_source', 'qemu_build', 'kernel', 'image', 'image_format',
+                 'ssh_key', 'ssh_user', 'ssh_port', 'accel', 'memory', 'append', 'jobs',
+                 'build_timeout', 'boot_timeout', 'probe_timeout', 'ssh_timeout'):
+        argv.extend(['--' + name.replace('_', '-'), str(getattr(config, name))])
+    proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    communication = asyncio.create_task(proc.communicate())
+    cancelled = None
+    try:
+        stdout, stderr = await asyncio.shield(communication)
+    except asyncio.CancelledError as exc:
+        from anyio import CancelScope
+        cancelled = exc
+        if proc.returncode is None:
+            try:
+                proc.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                pass
+        # The SDK also uses AnyIO cancel scopes; let the runner finish cleanup
+        # even when its MCP request scope has already been cancelled.
+        with CancelScope(shield=True):
+            stdout, stderr = await communication
+    try:
+        validation = json.loads(stdout)
+        if not isinstance(validation, dict):
+            raise ValueError('Runner did not return a JSON object')
+    except (ValueError, UnicodeDecodeError) as exc:
+        validation = dict(state='failed', stage='runner', failure_category='host_error',
+                          error=f'Runner exit={proc.returncode}: {exc}; ' + stderr.decode(errors='replace')[-4000:],
+                          code_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                          expected_driver=config.pci_driver, linked_build_verified=False, probe_verified=False)
+    if 'final_driver' not in validation:
+        # A failed reload can still collect a fresh binding in its finally block.
+        binding = validation.get('diagnostics', {}).get('load.txt', {}).get('text', '')
+        match = re.search(r'Kernel driver in use:\s*(\S+)', binding)
+        validation['final_driver'] = match[1] if match else None
+    validation['passed'] = bool(proc.returncode == 0 and validation.get('state') == 'completed'
+        and validation.get('linked_build_verified') and validation.get('probe_verified')
+        and validation.get('final_driver') == config.pci_driver
+        and validation.get('code_sha256') == hashlib.sha256(path.read_bytes()).hexdigest())
+    validation['blocked_reason'] = probe_blocker(validation)
+    if cancelled:
+        cancelled.validation = validation
+        raise cancelled
+    return validation
+
+
+def publish_step4(out: Path, driver: str, code: str, meta: dict):
+    """先准备完整 C/run.json，再替换目录；发布失败时恢复上一份成功产物。"""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.publish-step4-', dir=out.parent) as tmp:
+        staged, backup = Path(tmp) / 'new', Path(tmp) / 'previous'
+        save_code_result(staged, driver, code, meta)
+        if out.exists():
+            out.rename(backup)
+        try:
+            staged.rename(out)
+        except BaseException:
+            if backup.exists():
+                backup.rename(out)
+            raise
+
+
+async def execute_step4(args, base: Path, workspace: Path) -> int:
+    """初检成功直接发布；失败后仅在一个 agent 会话内修复、链接和验证绑定。"""
+    out = base / 'step4'
+    candidate = workspace / f'{args.driver}_pci.c'
+    attempts, metrics = [], []
+    repair = None
+    store = None
+    report = {'changes': [], 'needed_sources': [], 'blocked_reason': None}
+    stage = 'input'
+    selected_model = None
+    agent_calls = 0
+    original = None
+    validation = None
+
+    async def checker():
+        """为每次候选保留带哈希的阶段、命令和失败日志，供会话内及最终排错。"""
+        nonlocal validation, stage
+        print(f'Step4 verification {len(attempts) + 1}: build/link QEMU and probe', flush=True)
+        stage = 'verification'
+        try:
+            validation = await check_probe(args, candidate)
+        except asyncio.CancelledError as exc:
+            validation = getattr(exc, 'validation', None)
+            if validation:
+                attempts.append(validation)
+            raise
+        attempts.append(validation)
+        validation['repair_checks_remaining'] = args.step4_checks - (repair.checks if repair else 0)
+        print(f"Step4 check: stage={validation.get('stage')} passed={validation['passed']} "
+              f"category={validation.get('failure_category')} driver={validation.get('final_driver')}", flush=True)
+        return validation
+
+    try:
+        original = (base / 'step3' / f'{args.driver}_pci.c').read_text()
+        template = args.template.read_text()
+        if not original.strip():
+            raise ValueError('Step4 requires a complete, nonempty Step3 C file')
+        candidate.write_text(original)
+        initial = await checker()
+        if not initial['passed']:
+            if initial['blocked_reason']:
+                raise ValueError(initial['blocked_reason'])
+            stage = 'static_summary'
+            model_path = args.analysis_dir.resolve() / args.driver / 'model.json'
+            model = json.loads(model_path.read_text())
+            if model.get('device') != args.driver or model.get('schema_version') != SCHEMA:
+                raise ValueError('Step4 requires matching model.device and supported static-analysis schema')
+            summary = build_summary_step4(model, model_path)
+            failures = {'current_attempt': initial}
+            failure_path = out / 'failure.json'
+            if failure_path.is_file():
+                historical = json.loads(failure_path.read_text())
+                failures['historical_attempt'] = {key: historical[key] for key in (
+                    'stage', 'failure_category', 'error', 'input_code_sha256', 'validation', 'repair_report')
+                    if key in historical}
+            system, prompt = compose_step4(summary, original, failures, args.source_root.resolve(), template)
+            prompt += (f'\n\nSESSION LIMITS\nAt most {args.step4_checks} repair_probe checks after the initial check; '
+                       f'{args.step4_turns} SDK turns, {args.step4_timeout} seconds including tool execution. '
+                       f'Linux source tool-response budget: {args.step4_evidence_chars} characters. '
+                       'The supplied summary is outside this budget. Return blocked with the actual reason when exhausted.')
+            store = EvidenceStore({}, args.source_root, args.step4_evidence_chars)
+            stage = 'agent_setup'
+            env, selected_model = agent_env(args.env_file, args.provider, args.model)
+            env['CLAUDE_CONFIG_DIR'] = str(workspace / 'step4-sdk')
+            env['MCP_TOOL_TIMEOUT'] = str(int(1000 * (args.build_timeout + args.boot_timeout
+                                                   + args.probe_timeout + 15 * args.ssh_timeout + 120)))
+
+            def validator(code):
+                """每个补丁保持完整 PCI 模板结构、设备类型和已存在的实现。"""
+                validate_step2(code, args.driver, original, preserve_existing=True)
+
+            repair = ProbeRepairWorkspace(candidate, checker, validator, args.step4_checks)
+            repair.validation = initial
+            from claude_agent_sdk import ClaudeAgentOptions, AssistantMessage, ResultMessage, query
+            options = ClaudeAgentOptions(tools=[], allowed_tools=[
+                'mcp__evidence__read_source', 'mcp__evidence__search_source', 'mcp__repair__repair_probe'],
+                mcp_servers={'evidence': store.sdk_server(include_analysis=False), 'repair': repair.sdk_server()},
+                strict_mcp_config=True, permission_mode='bypassPermissions', setting_sources=[],
+                system_prompt=system, cwd=str(workspace), env=env, model=selected_model,
+                max_turns=args.step4_turns, max_budget_usd=args.max_budget_usd)
+            final = None
+            stage = 'agent'
+            agent_calls = 1
+            # One query only; every repair and real validation remains inside this session.
+            async with asyncio.timeout(args.step4_timeout) if hasattr(asyncio, 'timeout') else _timeout_compat(args.step4_timeout):
+                async for message in query(prompt=prompt, options=options):
+                    if isinstance(message, AssistantMessage):
+                        log_tool_calls(message, 'step4')
+                    elif isinstance(message, ResultMessage):
+                        final = message
+            if final is not None:
+                metrics.append({key: getattr(final, key, None) for key in
+                    ('subtype', 'is_error', 'num_turns', 'duration_ms', 'usage', 'total_cost_usd')})
+            stage = 'agent_result'
+            if final is None or final.is_error or final.subtype != 'success':
+                raise ValueError(f'Step4 incomplete: {getattr(final, "subtype", "no result")}')
+            report = parse_result(final.result or '')
+            if report.get('status') == 'blocked':
+                raise ValueError(report.get('blocked_reason') or 'Step4 blocked without a reason')
+            digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+            if (report.get('status') != 'ok' or not validation or not validation['passed']
+                    or report.get('code_sha256') != digest or validation.get('code_sha256') != digest
+                    or validation.get('final_driver') != (args.pci_driver or args.driver)):
+                raise ValueError('Step4 requires real probe success for the final hash and expected driver')
+            if not isinstance(report.get('changes'), list) or report.get('needed_sources') != [] or report.get('blocked_reason'):
+                raise ValueError('Step4 must report changes and no blocking evidence or prerequisite')
+        stage = 'publish'
+        code = candidate.read_text()
+        if repair:
+            validate_step2(code, args.driver, original, preserve_existing=True)
+        # Keep failed-attempt details only in failure.json; successful run metadata stays compact.
+        checks = [{key: value for key, value in item.items() if key != 'diagnostics'} for item in attempts]
+        meta = dict(state='completed', stage='step4', driver=args.driver, previous_stage='step3',
+                    model=selected_model, prompt_version='step4-probe-repair-v1',
+                    code_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest(),
+                    previous_code_sha256=hashlib.sha256(original.encode()).hexdigest(),
+                    linked_build_verified=True, probe_verified=True, functional_verified=False,
+                    expected_driver=args.pci_driver or args.driver, final_driver=validation['final_driver'],
+                    initial_validation=checks[0], validation=checks[-1], attempts=checks,
+                    agent_calls=agent_calls, repair_checks=repair.checks if repair else 0,
+                    sessions=metrics, changes=report['changes'],
+                    evidence_dedup=store.stats() if store else {},
+                    prompt_sources={str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in (
+                        HERE / 'prompts/step4_agent.md', HERE / 'prompts/static_summary/step4.md',
+                        HERE / 'prompts/template_rules.md', args.template, HERE / 'prompt_builder.py',
+                        HERE / 'truman_loader.py', HERE / 'extract_step4_summary.py',
+                        LEGACY / 'system.txt')})
+        publish_step4(out, args.driver, code, meta)
+        print(f'Saved step4 (real probe verified): {out}', flush=True)
+        return 0
+    except Exception as exc:
+        out.mkdir(parents=True, exist_ok=True)
+        candidate_digest = hashlib.sha256(candidate.read_bytes()).hexdigest() if candidate.is_file() else None
+        dump(out / 'failure.json', dict(state='failed', stage=stage,
+             failure_stage=validation.get('stage') if validation and not validation.get('passed') else stage,
+             failure_category=validation.get('failure_category') if validation and not validation.get('passed') else stage,
+             error=str(exc) or type(exc).__name__, validation=validation, attempts=attempts,
+             repair_report=report, sessions=metrics, agent_calls=agent_calls,
+             repair_checks=repair.checks if repair else 0,
+             input_code_sha256=hashlib.sha256(original.encode()).hexdigest() if original is not None else None,
+             candidate_code_sha256=candidate_digest,
+             probe_verified=False, linked_build_verified=bool(validation and validation.get('linked_build_verified')
+                 and candidate_digest and validation.get('code_sha256') == candidate_digest)))
+        print(f'Step4 failed ({stage}): {str(exc) or type(exc).__name__}', flush=True)
         return 1
 
 
@@ -549,7 +794,7 @@ def main():
     p.add_argument('--evidence-chars', type=int, default=90000)
     p.add_argument('--max-budget-usd', type=float)
     p.add_argument('--prepare', action='store_true')
-    p.add_argument('--stage', choices=('step1', 'step2', 'step3', 'all'), default='step1')
+    p.add_argument('--stage', choices=('step1', 'step2', 'step3', 'step4', 'all'), default='step1')
     p.add_argument('--case', default='', help='optional named example under results/<driver>')
     p.add_argument('--qemu-build', type=Path, default=HERE / '.qemu-build')
     p.add_argument('--clangd', default=shutil.which('clangd') or shutil.which('clangd-16') or 'clangd')
@@ -557,6 +802,11 @@ def main():
     p.add_argument('--step3-turns', type=int, default=25)
     p.add_argument('--step3-timeout', type=int, default=900)
     p.add_argument('--step3-evidence-chars', type=int, default=40000)
+    p.add_argument('--step4-checks', type=int, default=6, help='Maximum repair/probe checks after the initial probe')
+    p.add_argument('--step4-turns', type=int, default=35)
+    p.add_argument('--step4-timeout', type=int, default=5400, help='One repair session deadline, including tool checks')
+    p.add_argument('--step4-evidence-chars', type=int, default=90000)
+    add_probe_arguments(p, include_build=False)
     p.add_argument('--step2-turns', type=int, default=65)
     p.add_argument('--step2-timeout', type=int, default=1500)
     p.add_argument('--step2-evidence-chars', type=int, default=120000)
@@ -566,7 +816,8 @@ def main():
     if args.case and not re.fullmatch(r'[A-Za-z0-9_-]+', args.case):
         p.error('case must be a directory basename')
     if min(args.max_turns, args.timeout, args.evidence_chars, args.step2_turns, args.step2_timeout, args.step2_evidence_chars,
-           args.step3_checks, args.step3_turns, args.step3_timeout, args.step3_evidence_chars) <= 0:
+           args.step3_checks, args.step3_turns, args.step3_timeout, args.step3_evidence_chars,
+           args.step4_checks, args.step4_turns, args.step4_timeout, args.step4_evidence_chars) <= 0:
         p.error('limits must be positive')
     try:
         model, system, prompt, template, meta = prepare(args)
@@ -576,6 +827,15 @@ def main():
             if not shutil.which(args.clangd):
                 p.error('clangd executable not found; use --clangd')
         if args.prepare:
+            if args.stage == 'step4':
+                base = HERE / 'results' / args.driver
+                if args.case:
+                    base /= args.case
+                path = base / 'step3' / f'{args.driver}_pci.c'
+                probe_preflight(probe_options(args, path))
+                print(f'Step4 input check passed: {args.driver}; no build, guest, API call or files written. '
+                      'Static summary is loaded only if probe fails and a repair session is needed.')
+                return
             if args.stage == 'step3':
                 print(f'Step3 input check passed: {args.driver}; no static analysis loaded, no API call or files written.')
                 return
@@ -599,11 +859,15 @@ def main():
                     if status:
                         return status
                 if args.stage in ('step3', 'all'):
-                    return await execute_step3(args, base, Path(tmp))
+                    status = await execute_step3(args, base, Path(tmp))
+                    if status:
+                        return status
+                if args.stage in ('step4', 'all'):
+                    return await execute_step4(args, base, Path(tmp))
                 return 0
             code = asyncio.run(pipeline())
         raise SystemExit(code)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         p.exit(1, f'{exc}\n')
 
 

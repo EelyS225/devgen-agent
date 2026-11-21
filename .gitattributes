@@ -1,0 +1,3 @@
+# Preserve the bundled upstream prompt bytes, including their original CRLF
+# and Markdown trailing spaces. Runtime readers normalize newlines as before.
+prompts/legacy/*.txt -text -whitespace

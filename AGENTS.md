@@ -13,12 +13,12 @@
 
 ## 阶段与模块约束
 
-- step1/step2/step3 主流程统一在 agent_start.py；提示词组合放 prompt_builder.py，MCP/证据工具放 evidence.py，复用已有实现。保留用户已有注释，每个新增函数附说明注释。
+- step1/step2/step3/step4 主流程统一在 agent_start.py；提示词组合放 prompt_builder.py，MCP/证据工具放 evidence.py，复用已有实现。保留用户已有注释，每个新增函数附说明注释。
 - 用户明确请求重新运行或修复时可执行对应阶段；step3 初检报错才启动一次修复会话，会话内用工具完成修改和检查，不按失败次数新建会话。禁止为展示额外重复运行。
 - step1 保留 C、result.json、run.json，result 仅供本阶段程序处理，不传给下一阶段模型；step2/step3 只保留 C 和程序生成的 run.json，成功替换时移除旧 result.json，step4 同样不生成模型报告文件。clangd/修复中间代码与临时编译数据库退出清理。真实 QEMU 构建缓存属于必要检查依赖，放 .qemu-build 并忽略。
 - step2 模型只返回 {"code":"完整虚拟设备 C 源码"}，程序提取 C；必须沿用 pci_template.txt 渲染的 step1 骨架。two_examples.txt 仅为实现参考，不发送末尾 OK 握手，不替换当前模板或移植无关设备事实。
 - 每阶段提示词发送完整 pci_template.txt，使用 prompts/template_rules.md 约束阶段范围；后续阶段同时提供上一版代码并在其上修改，不从空模板重建，不改无关部分。step2 仅提取非空 code 字符串保存 C，不做模板、占位符、API 或语法检查；真实检查交给 step3/step4。
-- step3/step4 的上一阶段产物只输入 .c 文件，另提供当前及相关历史失败诊断，不读取/传递上一阶段 result.json 或 run.json。step3 不发送静态分析 summary、truman_format.md，也不注册 analysis；主要依据 C 和 clangd/编译失败修复，源码工具只在诊断需要时使用。当前诊断与历史失败分开标注，不把旧哈希的检查结果当作当前代码状态。step3 一次 query 内可多次修复/复检，最终返回成功或具体 blocked_reason；step4 同样的提示词协议已准备，运行工具尚未接入。
+- step3/step4 的上一阶段产物只输入 .c 文件，另提供当前及相关历史失败诊断，不读取/传递上一阶段 result.json 或 run.json。step3 不发送静态分析 summary、truman_format.md，也不注册 analysis；主要依据 C 和 clangd/编译失败修复，源码工具只在诊断需要时使用。当前诊断与历史失败分开标注，不把旧哈希的检查结果当作当前代码状态。step3/step4 一次 query 内可多次修复/复检，最终返回成功或具体 blocked_reason；step4 使用 run_qemu 的真实链接/guest 验证，只发布最终哈希与预期驱动匹配的完整设备。
 - step2 以 probe 成功和功能还原为目标；step3 仅做 clangd 诊断驱动的最小修复，必须将 probe_verified 保持 false。
 - step1 只确定 PCI ID/BAR；step2 结合使用代码按需提取寄存器宏、硬件结构和静态表，不假定 step1 已收集这些定义。已有静态摘要先复用，缺失或未解析时再回查源码。
 - step1 的已确认 BAR facts 必须由宿主写入 realize 中的 bar_info/num_bars 初始化，供模板现有循环逐个注册，不能仅留在 JSON。保留 Field_Init_Real 给 step2 其他字段初始化，不允许模型通过静态 replacements 注入任意运行时代码；未知 BAR 表不得伪造注册。

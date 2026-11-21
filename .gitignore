@@ -1,6 +1,16 @@
 .venv/
 .env
 **/.env
+.env.*
+**/.env.*
+!.env.example
+!**/.env.example
+*.pem
+*.key
+*.id_rsa
+*.id_rsa.pub
+id_rsa*
+id_ed25519*
 .claude-runtime/
 __pycache__/
 *.pyc
@@ -13,3 +23,26 @@ prepared/
 
 .qemu-build/
 .deps/
+
+# External source trees, archives and machine-specific build/guest assets
+/qemu*/
+/linux*/
+/build/
+/compile_commands.json
+*.tar
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.tgz
+*.zip
+*.img
+*.qcow2
+*.iso
+*.ko
+*.o
+*.a
+*.so
+*.log
+bzImage
+vmlinux
+.pytest_cache/

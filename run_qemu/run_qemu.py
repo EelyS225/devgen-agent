@@ -116,6 +116,30 @@ def publish(work, output, meta):
         shutil.rmtree(output / 'failure', ignore_errors=True)
 
 
+def diagnostics(work, limit=36000):
+    """Return bounded log excerpts before transient attempt files are removed."""
+    result = {}
+    for name in ('probe_commands.txt', 'load.txt', 'load_before.txt', 'build_fail.txt',
+                 'err_msg.txt', 'dmesg_before.txt', 'vm.log', 'qemu.log', 'ssh_failed.txt',
+                 'ssh_boot.txt', 'udev_settle.txt', 'shutdown.txt'):
+        path = work / name
+        if not path.is_file() or limit <= 0:
+            continue
+        size = path.stat().st_size
+        budget = min(limit, 10000 if name == 'build_fail.txt' else 6000)
+        with path.open('rb') as stream:
+            if size > budget:
+                head = stream.read(budget // 3)
+                stream.seek(size - (budget - len(head)))
+                content = head + b'\n... log excerpt omitted ...\n' + stream.read()
+            else:
+                content = stream.read()
+        text = content.decode('utf-8', errors='replace')
+        result[name] = dict(text=text, total_bytes=size, truncated=size > budget)
+        limit -= len(content)
+    return result
+
+
 def run_probe(args):
     """Perform exactly one build/probe attempt and return a structured host-owned result."""
     identity = preflight(args)
@@ -147,13 +171,18 @@ def run_probe(args):
                 if meta.get('shutdown', {}).get('timed_out'):
                     raise ProbeError('ssh_command_failed', 'Guest shutdown command timed out')
                 meta.update(state='completed', stage='build_only' if args.build_only else 'verified')
-            except (ProbeError, OSError, subprocess.SubprocessError) as exc:
-                meta.update(state='failed', failure_category=getattr(exc, 'category', 'host_error'),
-                            error=str(exc), probe_verified=False, result_code=2, is_have_kernel_in_use=False)
+            except (ProbeError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+                meta.update(state='failed', failure_category=getattr(exc, 'category',
+                            'cancelled' if isinstance(exc, KeyboardInterrupt) else 'host_error'),
+                            error=str(exc) or 'Verification interrupted; attempt resources cleaned up',
+                            probe_verified=False, result_code=2, is_have_kernel_in_use=False)
             meta['result_code'] = legacy_result_code(meta)
             meta['is_have_kernel_in_use'] = bool(meta['result_code'] == 0 and meta['probe_verified'])
             meta['duration_seconds'] = round(time.monotonic() - started, 3)
-            publish(work, args.output, meta)
+            if getattr(args, 'transient', False):
+                meta['diagnostics'] = diagnostics(work)
+            else:
+                publish(work, args.output, meta)
     return meta
 
 
@@ -177,17 +206,13 @@ def modify_compile_run(args) -> tuple[int, bool]:
     return result.get('result_code', 0), result.get('is_have_kernel_in_use', False)
 
 
-def parser():
-    """Expose local paths and verification limits; standalone mode leaves agent stages unchanged."""
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--code', type=Path, required=True)
-    p.add_argument('--device', help='QOM type, defaults to TYPE_PCIBASE_DEVICE')
-    p.add_argument('--vendor-id', type=lambda x: int(x, 0))
-    p.add_argument('--device-id', type=lambda x: int(x, 0))
+def add_probe_arguments(p, include_build=True):
+    """Share guest paths and verification limits with the Step4 agent entry point."""
     p.add_argument('--pci-driver', help='Expected Linux PCI driver name')
     p.add_argument('--module', help='modprobe name, defaults to --pci-driver')
     p.add_argument('--qemu-source', type=Path, default=PROJECT / 'qemu-8.2.10')
-    p.add_argument('--qemu-build', type=Path, default=HERE.parent / '.qemu-build')
+    if include_build:
+        p.add_argument('--qemu-build', type=Path, default=HERE.parent / '.qemu-build')
     p.add_argument('--kernel', type=Path, default=HERE / '.linux-build/arch/x86/boot/bzImage')
     p.add_argument('--image', type=Path, default=HERE / 'image/bullseye.img')
     p.add_argument('--image-format', choices=('raw', 'qcow2'), default='raw')
@@ -197,14 +222,25 @@ def parser():
     p.add_argument('--accel', choices=('tcg', 'kvm'), default='tcg')
     p.add_argument('--memory', type=int, default=4096)
     p.add_argument('--append', default='console=ttyS0 root=/dev/sda rw earlyprintk=serial net.ifnames=0 panic=-1')
-    p.add_argument('--output', type=Path, help='Defaults to run_qemu/out/<QOM type>')
     p.add_argument('--jobs', type=int, default=8)
     p.add_argument('--build-timeout', type=float, default=1200)
     p.add_argument('--boot-timeout', type=float, default=240)
     p.add_argument('--probe-timeout', type=float, default=60)
     p.add_argument('--ssh-timeout', type=float, default=15)
+
+
+def parser():
+    """Expose standalone build/probe options, including transient agent diagnostics."""
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--code', type=Path, required=True)
+    p.add_argument('--device', help='QOM type, defaults to TYPE_PCIBASE_DEVICE')
+    p.add_argument('--vendor-id', type=lambda x: int(x, 0))
+    p.add_argument('--device-id', type=lambda x: int(x, 0))
+    add_probe_arguments(p)
+    p.add_argument('--output', type=Path, help='Defaults to run_qemu/out/<QOM type>')
     p.add_argument('--build-only', action='store_true')
     p.add_argument('--prepare', action='store_true')
+    p.add_argument('--transient', action='store_true', help='Return bounded diagnostics without publishing attempt files')
     return p
 
 
@@ -214,8 +250,11 @@ def main():
     try:
         result = run_probe(args)
     except (ProbeError, OSError, ValueError) as exc:
-        result = dict(state='failed', failure_category=getattr(exc, 'category', 'configuration_error'),
-                      error=str(exc), probe_verified=False, result_code=2, is_have_kernel_in_use=False)
+        result = dict(state='failed', stage='preflight', failure_category=getattr(exc, 'category', 'configuration_error'),
+                      error=str(exc), linked_build_verified=False, probe_verified=False,
+                      result_code=2, is_have_kernel_in_use=False,
+                      code_sha256=digest(args.code) if args.code.is_file() else None,
+                      expected_driver=args.pci_driver)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return result.get('result_code', 0)
 
