@@ -1,96 +1,60 @@
-# Agent / Truman adapter for the legacy structure phase
+# Structure Phase — PCI ID and BAR metadata
 
-The modeling rules above come from DevGen_Core/prompts/system.txt, step0.txt,
-step1.txt and step1_iteration.txt. This section adapts their input, retrieval,
-placeholder transport and missing-information protocol, not their phase scope.
-Target QEMU 8.2.10; ultimate goals are real probe/bind success and evidence-backed
-functionality. This call implements ONLY Phase 1. Do not claim compilation/probe success.
+Target QEMU 8.2.10. Determine the FIRST PCI entry's Vendor/Device ID and its BAR
+indices, MMIO/PIO types and sizes. Preserve TYPE_PCIBASE_DEVICE and template text.
+Do not implement runtime behavior, register handlers, DMA or interrupts.
+Register macros, hardware structures and static tables are retrieved as needed in step2;
+read them here only if needed to determine PCI ID or BAR metadata.
 
-## Input and tools (replaces Relevant_Source and the old symbol-database loop)
+## INFORMATION RETRIEVAL
 
-1. First analyze INPUT SUMMARY using the field guide. Resolved, unambiguous analysis
-   facts can be used directly; do not redundantly read all source.
-2. The host has loaded the COMPLETE model.json into memory. All omitted fields remain
-   accessible through `analysis`. The summary is not a complete device specification.
-   - section="function", key=<name>: definition source and paginated CFG paths.
-   - section="site", key=<site_id>: ops, unresolved call and enclosing function names.
-   - Other top-level section names: paginated raw records; key is a literal filter.
-   - Follow total/next_offset as needed; absence in a page is not absence in the model.
-3. For uncertain, conflicting or failed analysis, use `read_source` at a complete
-   source path and line (source="drivers/.../x.c:123", start=0, count=70).
-   Resolve basename-only references through the enclosing function's full path.
-   Use `search_source(scope="drivers/...", text="SYMBOL", limit=30)` for macros,
-   enum/struct definitions, initialization tables and assignment chains.
-4. Function-pointer passing remains unsupported by the analyzer. Resolve the FIRST
-   PCI entry's variant/driver_data/revision and associated ops initializer; follow
-   only relevant probe/init indirect sites. Do not claim general pointer analysis.
-5. After each retrieval apply the legacy iteration rule: change only conclusions
-   justified by new evidence. No fresh full-source dump or independent phase restart.
-6. API counts/limits are bounds, not semantic evidence. Narrow a query on error or
-   truncation. If the budget ends, return partial/blocked with explicit next lookups.
+Use resolved id_table/io facts directly from the summary without reconfirming them.
+For missing, unresolved, conflicting or insufficient ID/BAR information, use
+read_source/search_source along source paths, lines, table names and
+references[].name/source already supplied. No analysis queries are needed in step1.
+Follow driver_data/variant initializers only to identify this PCI entry's BARs.
+Group independent source requests in the same response when useful; wait for
+dependent results and stop once ID/BAR gaps are resolved. Keep unresolved gaps
+explicit if source lookup fails; do not guess.
 
-## Evidence and strict modeling boundary
+## BAR SIZE
 
-Retain all seven static categories in legacy step1: PCI identification; BAR metadata;
-literal register offsets; masks/enums/constants; static structures; IRQ capability
-presence; probe/init static tables. No behavior, state fields, handlers, callbacks,
-DMA rings, timers, reset logic or non-placeholder edits are allowed.
+For each target BAR, find the maximum BAR-relative byte offset accessed by this
+PCI variant. Compute required_bytes = max(offset + access_width_bytes) across
+its accesses, then size = the smallest power of two >= required_bytes. For
+example, offset 0x1000 with a 4-byte access requires size 0x2000, not 0x1000.
+Include fixed windows and bounded indexed accesses through their last accessed
+byte. An explicit required resource/window length is also a lower bound.
+This offset-based rule replaces the legacy explicit-size-only restriction.
 
-- Preserve original driver names and literal constants; do not synthesize a new
-  register map or rename/merge definitions. An evaluated macro expression may be
-  recorded as a derived fact with its expression and operands; do not insert a
-  synthesized register macro in step1 (legacy literal-offset restriction).
-- Copy only necessary, explicitly declared, QEMU-compatible static hardware layouts.
-  Do not embed kernel locks, software structs or function-pointer dispatch tables
-  into QEMU. Preserve layout/order of copied declarations.
-- io.region is not a BAR index; io.bytes is not a length. Null/unresolved/sentinel
-  offsets are unknown. pci_resource_len() is normally runtime, not a literal size.
-- Use only the FIRST PCI entry. class=0/class_mask=0 is not a hardware class code.
-- Read-only inspection of init checks may identify environment requirements such as
-  hypervisor/IOMMU/guest firmware; record them as facts/blockers without implementing
-  behavior. Guest firmware requests do not imply QEMU host firmware-file loading.
-- An IRQ flag proves use of a capability, not the exact vector count or IRQ workflow.
-- Non-placeholder template issues (revision, INTx pin, msix_uninit, etc.) remain
-  blockers for the next phase. Preserve TYPE_PCIBASE_DEVICE and never use pci_set_dma
-  or pci_set_dma_mask. No additional approval requirement is implied by phase handoff.
+When size is missing, follow io[].source into the source/register macros and trace
+access addresses back to the BAR base. For sliding windows, use the translated
+BAR-relative offset, not the internal register address. io[].offsets and io[].bytes
+are NOT register offsets. Check relevant access paths for this variant. If offsets,
+widths or dynamic bounds
+remain unresolved, keep size unknown rather than guessing. Record offset/width
+evidence and the sizing calculation in the bars fact's evidence; the derived
+size is a virtual BAR allocation, not proof of physical hardware capacity.
 
-## Output transport (replaces code + needed_sources)
+## OUTPUT FORMAT (STRICT)
 
-Return exactly one JSON object, no prose or fences. To avoid repeating the complete
-400-line template, return static replacements; the host applies them to the original
-full template and saves the C intermediate. This changes transport only.
+Return JSON only:
+{"status":"partial","replacements":[],"facts":[],"unresolved":[],"next_steps":[]}
 
-Writable placeholders (names without #): HeadFile, Related_Config_Info,
-Other_Addition_Info_Defin, VENDOR_ID, DEVICE_ID, CLASS_ID.
-Only confirmed static definitions go into these slots; ID/class values must be
-concrete 16-bit decimal/hexadecimal numbers. BAR/IRQ metadata, callback bindings and
-other structural facts go into facts for Phase 2. Do not fill runtime slots.
-Leave unknown static slots out of replacements. Empty optional static insertions
-require an evidence-based explanation. Missing evidence never proves absent hardware.
-All runtime slots remain for Phase 2, including proven-unused ones (record the proof).
-
-{
-  "status": "partial",
-  "replacements": [],
-  "facts": [],
-  "unresolved": [],
-  "next_steps": []
-}
-
-- replacements item: {"placeholder": <allowed name>, "value": <C text or number string>,
-  "evidence": [<model:path or source path:line>]}.
-- facts item: {"item": <name>, "value": <JSON value>,
-  "confidence": "confirmed|inferred|unknown", "evidence": [<references>]}.
-  Inferred/unknown facts cannot justify concrete code replacements.
-- unresolved item: {"item": <missing fact or symbol>, "reason": <why unknown>,
-  "next_lookup": <source path:line, symbol or analysis query>, "probe_critical": <bool>}.
-  Retain legacy define:NAME / enum:NAME / struct:NAME / function:NAME conventions
-  when identifying missing driver symbols. Do not request ordinary Linux/PCI APIs
-  as missing driver symbols. Non-symbol gaps such as BAR size must also be explicit.
-- next_steps: evidence-backed follow-up tasks, not speculative hardware design.
-- status: ok only if all static slots and required facts are established; otherwise
-  partial or blocked. Runtime placeholders alone do not imply step1 failure.
-
-This output is a structure-phase artifact. A usable device requires Phase 2 behavior,
-Phase 3 compilation checks and Phase 4 guest validation. Never fill an unknown merely
-to make the intermediate file appear compilable.
+- replacements: {"placeholder":"VENDOR_ID","value":"0x1234",
+  "evidence":["model:id_table.第一项最终值[0]"]}. Fill VENDOR_ID and DEVICE_ID.
+  CLASS_ID, HeadFile, Related_Config_Info and Other_Addition_Info_Defin are optional;
+  use them only for confirmed ID/BAR definitions. Leave other slots unchanged.
+- facts: include {"item":"bars","value":[{"index":0,"type":"MMIO","size":4096}],
+  "confidence":"confirmed","evidence":["source/path.c:123"]}, using actual evidence,
+  not these example values. type is MMIO or PIO; size is an integer byte count.
+  Unknown values stay null with confidence=unknown. An empty list needs evidence
+  that this device has no BARs. The host renders confirmed BAR facts into realize's
+  bar_info/num_bars initialization before the existing registration loop. Do not
+  return BAR initialization C in replacements. Other field initialization stays
+  in Field_Init_Real for step2.
+- unresolved: {"item":<ID/BAR gap>,"reason":<why unknown>,
+  "next_lookup":<path:line or symbol>}. next_steps contains remaining follow-ups.
+- status=ok requires Vendor/Device ID and all target BAR indices/types/sizes confirmed,
+  with no unresolved gaps. Otherwise use partial or blocked. Optional slots and
+  later-phase runtime placeholders do not prevent completion.

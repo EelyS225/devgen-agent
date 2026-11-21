@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Load Truman ``model.json`` files without putting the whole file in a prompt.
-
-The analyzer output is intentionally kept on disk.  This module produces a small,
-deterministic index that an agent can use to decide which parts of the original
-analysis and which source locations need to be read.
-"""
+"""Load Truman model.json and build stage-specific evidence summaries in memory."""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +7,13 @@ import json
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
+
+try:
+    from .extract_mmio_reads import extract_summary as extract_step2_summary
+    from .extract_step4_summary import extract_summary as extract_probe_summary
+except ImportError:
+    from extract_mmio_reads import extract_summary as extract_step2_summary
+    from extract_step4_summary import extract_summary as extract_probe_summary
 
 SCHEMA = "truman-llm-v3"
 SENTINEL = 0xDEADC0DE
@@ -49,14 +51,21 @@ def _operation_digest(ops: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def build_summary(model: dict[str, Any], model_path: Path) -> dict[str, Any]:
+def _build_summary_full(model: dict[str, Any], model_path: Path, stage: str) -> dict[str, Any]:
+    """Build the broad analysis view used by the later modeling stages.
+
+    The complete model remains available to :class:`EvidenceStore`; this view is
+    only used where a later stage needs a compact index in its prompt.  Keeping
+    it separate from ``build_summary_step1`` is intentional: the structure stage
+    must not pay for function/operation details that it cannot use yet.
+    """
     funcs = model.get("funcs") if isinstance(model.get("funcs"), dict) else {}
     ops = model.get("ops") if isinstance(model.get("ops"), list) else []
     unresolved = model.get("unresolved_calls") if isinstance(model.get("unresolved_calls"), list) else []
     return {
         "summary_version": 1,
+        "summary_stage": stage,
         "model_path": str(model_path.resolve()),
-        "schema_version": model.get("schema_version"),
         "device": model.get("device"),
         "status": model.get("status"),
         "probe": model.get("probe", []),
@@ -69,9 +78,40 @@ def build_summary(model: dict[str, Any], model_path: Path) -> dict[str, Any]:
         "probe_sources": {name: funcs.get(name, {}).get("source") for name in model.get("probe", [])},
         "operation_digest": _operation_digest(ops),
         "probe_unresolved_calls": [x for x in unresolved if x.get("function") in model.get("probe", [])],
-        "retrieval": "Use analysis(section=function,key=name) for CFG; section=site,key=sNN for records; other sections are paged raw records. All omitted data remain queryable.",
+        "retrieval": "analysis(section=function,key=exact_name) returns one complete function/CFG; section=site,key=exact_site_id returns owner name and one ops OR unresolved_calls object. No offset/limit for exact lookups. Other sections use optional substring key and offset/limit pagination. All omitted data remain queryable.",
         "unknown_top_level_fields": sorted(set(model) - KNOWN_FIELDS),
     }
+
+
+def build_summary_step1(model: dict[str, Any], model_path: Path) -> dict[str, Any]:
+    """Build the minimal structure-stage summary.
+
+    The initial context supplies only PCI identity and BAR/I/O evidence. Function CFGs,
+    operation records, unresolved calls and their derived counts are deliberately
+    omitted; the evidence server still keeps the complete model available when a
+    missing identity or BAR fact must be checked.
+    """
+    return {
+        "device": model.get("device"),
+        "id_table": model.get("id_table"),
+        "io": model.get("io", []),
+    }
+
+
+def build_summary_step2(model: dict[str, Any], model_path: Path) -> dict[str, Any]:
+    """在内存中提取行为建模证据；model_path 保留统一阶段接口，不读写摘要文件。"""
+    return extract_step2_summary(model)
+
+
+def build_summary_step3(model: dict[str, Any], model_path: Path) -> dict[str, Any]:
+    """Build the repair-stage summary; kept separate from the structure view."""
+    return _build_summary_full(model, model_path, "step3")
+
+
+def build_summary_step4(model: dict[str, Any], model_path: Path) -> dict[str, Any]:
+    """封装 probe 修复摘要；本接口只提取证据，不执行 QEMU 或修复会话。"""
+    return extract_probe_summary(model)
+
 
 #静态分析加载成summary流程，如果要改动原始提示词结果可以修改
 def load_summary(model_path: str | Path) -> dict[str, Any]:
@@ -80,7 +120,7 @@ def load_summary(model_path: str | Path) -> dict[str, Any]:
         model = json.load(stream)
     if model.get("schema_version") != SCHEMA:
         raise ValueError(f"Unsupported schema {model.get('schema_version')!r}; expected {SCHEMA!r}")
-    return build_summary(model, path)
+    return build_summary_step1(model, path)
 
 
 def main() -> None:

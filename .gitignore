@@ -10,3 +10,6 @@ new_staticAnalyze/
 results/
 prepared/
 .step1-*/
+
+.qemu-build/
+.deps/

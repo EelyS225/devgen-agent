@@ -1,0 +1,6 @@
+.linux-build/
+image/
+out/
+*.log
+__pycache__/
+image-manual/
